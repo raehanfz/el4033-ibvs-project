@@ -9,10 +9,6 @@ if str(ROOT_DIR) not in sys.path:
 import config as cfg
 
 
-# =============================================================================
-# SE(3) & Rotation Utilities
-# =============================================================================
-
 def skew(w: np.ndarray) -> np.ndarray:
     """Mengubah vektor 3D menjadi matriks skew-symmetric [w]_x."""
     wx, wy, wz = w
@@ -45,10 +41,6 @@ def project_to_so3(R: np.ndarray) -> np.ndarray:
     return R_ortho
 
 
-# =============================================================================
-# Main Visual Servoing Environment
-# =============================================================================
-
 class IBVSEnv:
     """
     Simulator Eye-in-Hand Image-Based Visual Servoing (IBVS) 6-DOF.
@@ -68,12 +60,11 @@ class IBVSEnv:
         self.depth_scale = float(depth_scale)
         self.rng = np.random.default_rng(seed)
 
-        # Hitung fitur target (desired) pada pose referensi
+        # Compute desired features at the reference pose
         self.s_star_norm, self.s_star_px, self.depths_star = self.project_points(
             cfg.DESIRED_ROT, cfg.DESIRED_POS
         )
 
-        # State internal
         self.R_wc = cfg.DESIRED_ROT.copy()
         self.t_wc = cfg.DESIRED_POS.copy()
         self.step_count = 0
@@ -92,7 +83,7 @@ class IBVSEnv:
         P_c = (cfg.TARGET_POINTS_3D - t_wc) @ R_wc  # shape: (4, 3)
         X, Y, Z = P_c[:, 0], P_c[:, 1], P_c[:, 2]
 
-        # Hindari pembagian dengan nol jika kamera melewati bidang target
+        # Avoid division by zero if camera crosses the target plane
         Z_safe = np.where(np.abs(Z) < 1e-6, 1e-6, Z)
         x = X / Z_safe
         y = Y / Z_safe
@@ -165,7 +156,6 @@ class IBVSEnv:
         """Menyusun dictionary observasi (ground-truth + noisy)."""
         s_norm_true, s_px_true, depths_true = self.project_points(self.R_wc, self.t_wc)
 
-        # Injeksi derau Gaussian pada piksel
         if self.pixel_noise_std > 0.0:
             noise_px = self.rng.normal(0.0, self.pixel_noise_std, size=8)
         else:
@@ -176,7 +166,6 @@ class IBVSEnv:
         s_norm_noisy[0::2] = (s_px_noisy[0::2] - cfg.CX) / cfg.FX
         s_norm_noisy[1::2] = (s_px_noisy[1::2] - cfg.CY) / cfg.FY
 
-        # Injeksi galat kedalaman: Z_hat = alpha * Z_true
         depths_est = self.depth_scale * depths_true
 
         return {
@@ -238,11 +227,10 @@ class IBVSEnv:
 
         obs = self._build_obs()
 
-        # Hitung RMSE piksel menggunakan koordinat ground-truth untuk evaluasi adil
+        # Evaluate RMSE against ground-truth coordinates
         err_px = obs["s_px_true"] - self.s_star_px
         rmse_px = float(np.sqrt(np.mean(err_px[0::2] ** 2 + err_px[1::2] ** 2)))
 
-        # Cek kriteria berhenti
         if np.any(obs["depths_true"] <= cfg.MIN_DEPTH_COLLISION):
             self.done = True
             self.status = "collision"
@@ -307,9 +295,7 @@ class IBVSEnv:
         raise RuntimeError("Gagal menemukan pose awal valid dalam batas max_tries.")
 
 
-# =============================================================================
-# Quick Self-Test (Jalankan: python src/env.py)
-# =============================================================================
+
 if __name__ == "__main__":
     env = IBVSEnv(pixel_noise_std=1.0, depth_scale=1.25, seed=42)
     pos0, rot0 = env.sample_valid_pose()
@@ -320,7 +306,6 @@ if __name__ == "__main__":
     print("Initial depths est :", np.round(obs["depths_est"], 3))
     print("In FoV:", env.check_in_fov(obs["s_px_true"]))
 
-    # Uji 5 langkah gerak maju pelan
     for _ in range(5):
         obs, done, info = env.step(np.array([0.0, 0.0, 0.1, 0.0, 0.0, 0.0]))
     print("After 5 steps ->", info["status"], "| RMSE (px):", round(info["rmse_px"], 2), "| Path (m):", round(info["path_length"], 4))
