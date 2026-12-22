@@ -19,7 +19,7 @@ TARGET_POINTS_3D = np.array([
 
 # Desired Camera Pose (Relative to Target)
 Z_STAR = 0.60  # Reference depth (m)
-DESIRED_POS = np.array([0.0, 0.0, -Z_STAR], dtype=np.float64)
+DESIRED_POS = np.array([0, 0, -Z_STAR], dtype=np.float64)
 DESIRED_ROT = np.eye(3, dtype=np.float64)
 
 # Simulation & Actuator Limits
