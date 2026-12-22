@@ -11,25 +11,15 @@ if str(ROOT_DIR) not in sys.path:
 
 import config as cfg
 from src.env import IBVSEnv
-from src.neural_ibvs import NeuralIBVS
+from src.neural_ibvs import load_neural_model, neural_ibvs
 
 
 def run_demo():
     env = IBVSEnv(pixel_noise_std=0.0, depth_scale=1.0, seed=None)
-    ctrl = NeuralIBVS(ROOT_DIR / "models" / "neural_ibvs_best.pt")
+    model, device = load_neural_model(ROOT_DIR / "models" / "neural_ibvs_best.pt")
 
-    # Sample a guaranteed-valid nominal starting pose
-    pos0, rot0 = env.sample_valid_pose(
-        dx_range=(-0.25, 0.25),
-        dy_range=(-0.25, 0.25),
-        dz_range=(-0.20, 0.40),       # positive = farther back than Z_STAR (0.60 m)
-        roll_deg_range=(-25.0, 25.0),
-        pitch_deg_range=(-25.0, 25.0),
-        yaw_deg_range=(-45.0, 45.0),
-    )
-    obs = env.reset(pos=pos0, rot=rot0)
-    start_yaw = float(np.rad2deg(np.arctan2(rot0[1, 0], rot0[0, 0])))
-    ctrl.reset()
+    obs = env.reset(pos=[0.10, 0.05, -0.80], euler_deg=(5.0, -5.0, 30.0))
+    start_yaw = 30.0
 
     positions = [obs["pos"].copy()]
     s_px_hist = [obs["s_px_true"].copy()]
@@ -38,15 +28,24 @@ def run_demo():
     rmses = [float(np.sqrt(np.mean(err0[0::2] ** 2 + err0[1::2] ** 2)))]
     v_hist = []
 
+    print("time(s)  rmse(px)  depth(m)  vz(m/s)  wz(rad/s)")
+
     done = False
     while not done:
-        v_c = ctrl.compute_control(obs)
+        v_c = neural_ibvs(obs, model, device=device)
         obs, done, info = env.step(v_c)
         positions.append(obs["pos"].copy())
         s_px_hist.append(obs["s_px_true"].copy())
         times.append(info["time"])
         rmses.append(info["rmse_px"])
         v_hist.append(info["v_c_applied"].copy())
+
+        if info["step"] % 25 == 0 or done:
+            v = info["v_c_applied"]
+            print(
+                f"{info['time']:7.2f} {info['rmse_px']:9.1f} {-obs['pos'][2]:9.2f}"
+                f" {v[2]:8.2f} {v[5]:10.2f}"
+            )
 
     positions = np.array(positions)
     s_px_hist = np.array(s_px_hist)
