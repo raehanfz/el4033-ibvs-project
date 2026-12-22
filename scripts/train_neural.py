@@ -17,7 +17,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import config as cfg
-from src.env import IBVSEnv
+from src.env import IBVSEnv, euler_to_rot
 from src.neural_ibvs import (
     NeuralIBVSNet,
     build_feature_vector,
@@ -25,19 +25,42 @@ from src.neural_ibvs import (
 )
 
 
+def _sample_pose_near(
+    env: IBVSEnv,
+    pos_center: np.ndarray,
+    rot_center: np.ndarray,
+    dpos_lim: float,
+    dangle_deg_lim: float,
+    margin: float = 10.0,
+    max_tries: int = 200,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample a valid FoV pose perturbed around an arbitrary goal pose."""
+    for _ in range(max_tries):
+        dpos = env.rng.uniform(-dpos_lim, dpos_lim, size=3)
+        pos = pos_center + dpos
+        dr, dp, dy = np.deg2rad(env.rng.uniform(-dangle_deg_lim, dangle_deg_lim, size=3))
+        rot = rot_center @ euler_to_rot(dr, dp, dy)
+        _, s_px, depths = env.project_points(rot, pos)
+        if np.all(depths > cfg.MIN_DEPTH_COLLISION + 0.1) and env.check_in_fov(s_px, margin=margin):
+            return pos, rot
+    return pos_center.copy(), rot_center.copy()
+
+
 def generate_dataset(
     num_samples: int = 80_000,
     seed: int = 42,
     lam_v: float = 2.0,
     lam_w: float = 2.0,
+    goal_conditioned: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Generate valid 3D camera poses via IBVSEnv.sample_valid_pose() across four
-    regimes (large yaw, nominal/wide, medium near-goal, fine convergence) and
-    compute shortest SE(3) geodesic oracle twists.
+    Generate dataset (valid 3D camera pose) dengan 4 bucket (large yaw, nominal/wide, medium near-goal, fine convergence)
+    dan mengkomputasi SE(3) geodesic oracle twist terpendek.
+
+    70% -> current pose + random valid goal pose (pose*, rot*)
+    30% -> canonical DESIRED_POS/ROT
     """
     env = IBVSEnv(pixel_noise_std=0.0, depth_scale=1.0, seed=seed)
-    s_star_norm = env.s_star_norm
 
     n_large_rot = int(0.35 * num_samples)
     n_nominal = int(0.35 * num_samples)
@@ -45,10 +68,11 @@ def generate_dataset(
     n_fine = num_samples - n_large_rot - n_nominal - n_medium
 
     regimes = [
-        # (name, count, kwargs for sample_valid_pose)
+        # (name, count, mode, kwargs)
         (
             "large_rotation",
             n_large_rot,
+            "global",
             dict(
                 dx_range=(-0.30, 0.30),
                 dy_range=(-0.30, 0.30),
@@ -62,6 +86,7 @@ def generate_dataset(
         (
             "nominal_wide",
             n_nominal,
+            "global",
             dict(
                 dx_range=(-0.30, 0.30),
                 dy_range=(-0.30, 0.30),
@@ -75,28 +100,14 @@ def generate_dataset(
         (
             "medium_near_goal",
             n_medium,
-            dict(
-                dx_range=(-0.08, 0.08),
-                dy_range=(-0.08, 0.08),
-                dz_range=(-0.08, 0.08),
-                roll_deg_range=(-12.0, 12.0),
-                pitch_deg_range=(-12.0, 12.0),
-                yaw_deg_range=(-12.0, 12.0),
-                margin=20.0,
-            ),
+            "local",
+            dict(dpos_lim=0.08, dangle_deg_lim=12.0, margin=10.0),
         ),
         (
             "fine_convergence",
             n_fine,
-            dict(
-                dx_range=(-0.02, 0.02),
-                dy_range=(-0.02, 0.02),
-                dz_range=(-0.02, 0.02),
-                roll_deg_range=(-3.0, 3.0),
-                pitch_deg_range=(-3.0, 3.0),
-                yaw_deg_range=(-3.0, 3.0),
-                margin=20.0,
-            ),
+            "local",
+            dict(dpos_lim=0.02, dangle_deg_lim=3.0, margin=10.0),
         ),
     ]
 
@@ -104,19 +115,47 @@ def generate_dataset(
     Y = np.empty((num_samples, 6), dtype=np.float32)
 
     idx = 0
-    for name, count, kwargs in regimes:
+    for name, count, mode, kwargs in regimes:
         t0 = time.perf_counter()
         for _ in range(count):
-            pos, rot = env.sample_valid_pose(**kwargs)
+            if goal_conditioned and env.rng.random() < 0.70:
+                pos_star, rot_star = env.sample_valid_pose(
+                    dx_range=(-0.20, 0.20),
+                    dy_range=(-0.20, 0.20),
+                    dz_range=(-0.15, 0.35),
+                    roll_deg_range=(-20.0, 20.0),
+                    pitch_deg_range=(-20.0, 20.0),
+                    yaw_deg_range=(-60.0, 60.0),
+                    margin=25.0,
+                )
+                s_star_norm, _, _ = env.project_points(rot_star, pos_star)
+            else:
+                pos_star = cfg.DESIRED_POS
+                rot_star = cfg.DESIRED_ROT
+                s_star_norm = env.s_star_norm
+
+            if mode == "global":
+                pos, rot = env.sample_valid_pose(**kwargs)
+            else:
+                pos, rot = _sample_pose_near(env, pos_star, rot_star, **kwargs)
+
             s_norm, _, _ = env.project_points(rot, pos)
-            v_star = se3_geodesic_oracle(rot, pos, lam_v=lam_v, lam_w=lam_w, saturate=True)
+            v_star = se3_geodesic_oracle(
+                rot,
+                pos,
+                lam_v=lam_v,
+                lam_w=lam_w,
+                saturate=True,
+                desired_rot=rot_star,
+                desired_pos=pos_star,
+            )
 
             X[idx] = build_feature_vector(s_norm, s_star_norm)
             Y[idx] = v_star.astype(np.float32)
             idx += 1
         print(f"  Generated {count:6d} samples for '{name}' in {time.perf_counter() - t0:.2f}s")
 
-    # Shuffle deterministically
+    # deterministic shuffle
     rng = np.random.default_rng(seed + 1)
     perm = rng.permutation(num_samples)
     return X[perm], Y[perm]
@@ -178,17 +217,18 @@ def train(args: argparse.Namespace) -> None:
     print(f"=== Training Feature-Space Neural IBVS on {device} ===")
     print(f"Dataset size: {args.num_samples:,} | Epochs: {args.epochs} | Batch size: {args.batch_size}")
 
-    # 1. Generate dataset
+    # Generate dataset
     t_gen = time.perf_counter()
     X, Y = generate_dataset(
         num_samples=args.num_samples,
         seed=args.seed,
         lam_v=args.lam_v,
         lam_w=args.lam_w,
+        goal_conditioned=args.goal_conditioned,
     )
     print(f"Total dataset generation time: {time.perf_counter() - t_gen:.2f}s")
 
-    # 2. Train / Val / Test split (80 / 10 / 10)
+    # Train / Val / Test split (80 / 10 / 10)
     n_total = len(X)
     n_train = int(0.8 * n_total)
     n_val = int(0.1 * n_total)
@@ -197,7 +237,7 @@ def train(args: argparse.Namespace) -> None:
     X_val, Y_val = X[n_train : n_train + n_val], Y[n_train : n_train + n_val]
     X_test, Y_test = X[n_train + n_val :], Y[n_train + n_val :]
 
-    # Normalize targets by physical actuator limits
+    # Normalize (physical actuator limit)
     output_scale = np.array(
         [cfg.V_MAX, cfg.V_MAX, cfg.V_MAX, cfg.OMEGA_MAX, cfg.OMEGA_MAX, cfg.OMEGA_MAX],
         dtype=np.float32,
@@ -227,7 +267,7 @@ def train(args: argparse.Namespace) -> None:
         shuffle=False,
     )
 
-    # 3. Initialize model
+    # Initialize model
     model = NeuralIBVSNet(
         in_dim=16,
         hidden_dim=args.hidden_dim,
@@ -248,7 +288,7 @@ def train(args: argparse.Namespace) -> None:
         optimizer, T_max=args.epochs, eta_min=1e-5
     )
 
-    weights_path = ROOT_DIR / "models" / "neural_ibvs_best.pt"
+    weights_path = ROOT_DIR / args.weights_out
     weights_path.parent.mkdir(parents=True, exist_ok=True)
 
     best_val_loss = float("inf")
@@ -325,7 +365,7 @@ def train(args: argparse.Namespace) -> None:
     train_elapsed = time.perf_counter() - t_train_start
     print(f"Training completed in {train_elapsed:.1f}s. Best Val Loss: {best_val_loss:.6f} (Epoch {best_epoch})")
 
-    # 4. Evaluate best model on held-out Test split
+    # Best model di test split
     ckpt = torch.load(weights_path, map_location=device, weights_only=True)
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
@@ -357,16 +397,17 @@ def train(args: argparse.Namespace) -> None:
     ckpt["test_mae_ang"] = mae_ang
     torch.save(ckpt, weights_path)
 
-    # 5. Save training history CSV and learning curve plot
+    # Training history logging
     results_dir = ROOT_DIR / "results"
     results_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = results_dir / "neural_training_history.csv"
+    stem = Path(args.weights_out).stem
+    csv_path = results_dir / ("neural_training_history.csv" if stem == "neural_ibvs_best" else f"{stem}_history.csv")
     with open(csv_path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=["epoch", "train_loss", "val_loss", "lr"])
         writer.writeheader()
         writer.writerows(history)
 
-    curve_path = results_dir / "neural_learning_curve.png"
+    curve_path = results_dir / ("neural_learning_curve.png" if stem == "neural_ibvs_best" else f"{stem}_learning_curve.png")
     plot_learning_curve(history, curve_path)
     print(f"Saved weights to:        {weights_path}")
     print(f"Saved history CSV to:    {csv_path}")
@@ -387,6 +428,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--noise-prob", type=float, default=0.5, help="Noise augmentation prob.")
     parser.add_argument("--max-noise-px", type=float, default=4.0, help="Max noise std (px) during training.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
+    parser.add_argument("--goal-conditioned", action="store_true", help="Randomize goal pose s* during training.")
+    parser.add_argument("--weights-out", type=str, default="models/neural_ibvs_best.pt", help="Output checkpoint path (relative to repo root).")
     parser.add_argument("--cpu", action="store_true", help="Force CPU training.")
     return parser.parse_args()
 

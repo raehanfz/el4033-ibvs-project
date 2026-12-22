@@ -10,21 +10,16 @@ if str(ROOT_DIR) not in sys.path:
 
 import config as cfg
 
-
-# =============================================================================
 # SE(3) Geodesic Oracle Utility
-# =============================================================================
 
 def rot_log(R: np.ndarray) -> np.ndarray:
-    """
-    Lie algebra logarithm map SO(3) -> so(3) as a 3D rotation vector (theta * u).
-    Handles small angles and angles near pi numerically stably.
+    """ Mengkonversi rotation matrix 3x3 menjadi 3D spin vector (thetau)
     """
     cos_theta = np.clip(0.5 * (np.trace(R) - 1.0), -1.0, 1.0)
     theta = float(np.arccos(cos_theta))
 
-    if theta < 1e-6:
-        # First-order Taylor approximation near identity
+    if theta < 1e-6: # small theta (biar gak 0/0)
+        # Aproksimasi Taylor first-order
         return 0.5 * np.array([
             R[2, 1] - R[1, 2],
             R[0, 2] - R[2, 0],
@@ -32,10 +27,10 @@ def rot_log(R: np.ndarray) -> np.ndarray:
         ], dtype=np.float64)
 
     if np.pi - theta < 1e-4:
-        # Near pi: extract rotation axis from diagonal of (R + I) / 2
+        # Near pi: extract rotation axis dari diagonal dari (R + I) / 2
         diag = np.clip(0.5 * (np.diag(R) + 1.0), 0.0, 1.0)
         axis = np.sqrt(diag)
-        # Resolve signs using off-diagonal elements
+        # Penyelesaian dengan off-diagonal elements
         k = int(np.argmax(axis))
         for j in range(3):
             if j != k and (R[k, j] + R[j, k]) < 0.0:
@@ -59,20 +54,21 @@ def se3_geodesic_oracle(
     lam_v: float = 2.0,
     lam_w: float = 2.0,
     saturate: bool = True,
+    desired_rot: np.ndarray | None = None,
+    desired_pos: np.ndarray | None = None,
 ) -> np.ndarray:
     """
-    Compute the FoV-safe, target-centered SE(3) geodesic (PBVS) camera twist
-    v_c* = [v, w] expressed in the current camera frame, driving
-    (R_wc, t_wc) -> (R*, t*) without camera retreat or FoV loss.
-
-    Kinematics of the target centroid p_c = -R_wc^T @ t_wc in the camera frame:
-        dp_c/dt = -v_lin - w_ang x p_c
-    To drive p_c -> p_c* = -R*^T @ t* along a straight line in the camera frame
-    while following the shortest SO(3) geodesic rotation:
-        w_ang* = lam_w * log(R_wc^T @ R*)^vee
-        v_lin* = lam_v * (p_c - p_c*) - w_ang* x p_c
+    Mengkomputasi target-centered SE(3) geodesic (PBVS) camera twist (FoV-safe) v_c*=[v, w]
+    yang dinyatakan dengan frame camera saat ini, drive (R_wc, t_wc) -> (R*, t*) tanpa camera retreat ataupun FoV loss
+    Kinematika centroid target p_c = -R_wc^T @ t_wc di frame camera: dp_c/dt = -v_lin-w_ang x p_c
+    Untuk drive p_c -> p_c*= -R*^T @ t* sepanjang garis lurus di camera frame dengan tetap mengikuti geodesic rotation SO(3):
+        w_ang* = lam_w*log(R_wc^T @ R*)^vee
+        v_lin* = lam_v*(p_c - p_c*) - w_ang* x p_c
     """
-    R_rel = R_wc.T @ cfg.DESIRED_ROT
+    R_star = cfg.DESIRED_ROT if desired_rot is None else desired_rot
+    t_star = cfg.DESIRED_POS if desired_pos is None else desired_pos
+
+    R_rel = R_wc.T @ R_star
     w_ang = lam_w * rot_log(R_rel)
 
     if saturate:
@@ -81,7 +77,7 @@ def se3_geodesic_oracle(
             w_ang = w_ang * (cfg.OMEGA_MAX / w_norm)
 
     p_c = -(R_wc.T @ t_wc)
-    p_star = -(cfg.DESIRED_ROT.T @ cfg.DESIRED_POS)
+    p_star = -(R_star.T @ t_star)
     v_lin = lam_v * (p_c - p_star) - np.cross(w_ang, p_c)
 
     if saturate:
@@ -91,10 +87,7 @@ def se3_geodesic_oracle(
 
     return np.concatenate([v_lin, w_ang]).astype(np.float64)
 
-
-# =============================================================================
-# Feature-Space Neural IBVS Network (Residual MLP)
-# =============================================================================
+# (Residual MLP) FEATURE-SPACE NEURAL IBVS Network (Residual MLP)
 
 class ResidualBlock(nn.Module):
     """Single-layer residual block with LayerNorm and SiLU activation."""
@@ -174,14 +167,12 @@ def build_feature_vector(s_norm: np.ndarray, s_star_norm: np.ndarray) -> np.ndar
     return np.concatenate([s_norm - s_star_norm, s_star_norm]).astype(np.float32)
 
 
-# =============================================================================
-# Inference Wrapper (Controller Interface)
-# =============================================================================
+# INFERENCE
 
 class NeuralIBVS:
     """
-    Inference wrapper for Feature-Space Neural IBVS.
-    Matches the controller interface required by scripts/benchmark.py:
+    Inference wrapper untuk Feature-Space Neural IBVS.
+    mencocokkan control interface yang dibutuhkan scripts/benchmark.py:
         - compute_control(obs: dict) -> np.ndarray of shape (6,)
         - reset() -> None
     """
@@ -226,9 +217,7 @@ class NeuralIBVS:
         return v_c
 
 
-# =============================================================================
-# Quick Smoke Test
-# =============================================================================
+# TEST
 if __name__ == "__main__":
     net = NeuralIBVSNet()
     n_params = sum(p.numel() for p in net.parameters())

@@ -5,8 +5,9 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-REPO_DIR = Path(r"e:\Documents\Tugas ITB\Semester 7\Robotika\Tubes")
-sys.path.insert(0, str(REPO_DIR))
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
 import config as cfg
 from src.env import IBVSEnv
@@ -14,19 +15,20 @@ from src.neural_ibvs import NeuralIBVS
 
 
 def run_demo():
-    env = IBVSEnv(pixel_noise_std=0.0, depth_scale=1.0, seed=2026)
-    ctrl = NeuralIBVS(REPO_DIR / "models" / "neural_ibvs_best.pt")
+    env = IBVSEnv(pixel_noise_std=0.0, depth_scale=1.0, seed=None)
+    ctrl = NeuralIBVS(ROOT_DIR / "models" / "neural_ibvs_best.pt")
 
-    # Sample a guaranteed-valid Large Optical-Axis Rotation pose (yaw 150-165 deg)
+    # Sample a guaranteed-valid nominal starting pose
     pos0, rot0 = env.sample_valid_pose(
         dx_range=(-0.25, 0.25),
         dy_range=(-0.25, 0.25),
         dz_range=(-0.20, 0.40),       # positive = farther back than Z_STAR (0.60 m)
         roll_deg_range=(-25.0, 25.0),
         pitch_deg_range=(-25.0, 25.0),
-        yaw_deg_range=(-45.0, 45.0),  # e.g., nominal yaw instead of 150–165°
+        yaw_deg_range=(-45.0, 45.0),
     )
     obs = env.reset(pos=pos0, rot=rot0)
+    start_yaw = float(np.rad2deg(np.arctan2(rot0[1, 0], rot0[0, 0])))
     ctrl.reset()
 
     positions = [obs["pos"].copy()]
@@ -59,7 +61,7 @@ def run_demo():
 
     fig = plt.figure(figsize=(12, 8.5), dpi=160)
     fig.suptitle(
-        f"NeuralIBVS Rollout — Large Yaw (155°) | {info['status'].upper()} in {info['time']:.2f}s "
+        f"NeuralIBVS Rollout — Start Yaw {start_yaw:+.1f}° | {info['status'].upper()} in {info['time']:.2f}s "
         f"(RMSE: {info['rmse_px']:.2f} px, Path: {info['path_length']:.3f} m)",
         fontsize=12,
         fontweight="bold",
@@ -120,7 +122,8 @@ def run_demo():
     ax4.legend(fontsize=8, ncol=2)
 
     plt.tight_layout()
-    out_path = Path(__file__).resolve().parent / "neural_demo_rollout.png"
+    out_path = ROOT_DIR / "results" / "neural_demo_rollout.png"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     plt.savefig(out_path)
     plt.close()
     print(f"Saved plot to: {out_path}")
