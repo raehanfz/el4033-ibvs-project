@@ -29,7 +29,7 @@ MAX_STEPS = int(T_MAX / DT)
 V_MAX = 0.5        # max linear velocity (m/s)
 OMEGA_MAX = 1.0    # max angular velocity (rad/s)
 
-# topping Criteria
+# Stopping Criteria
 CONV_RMSE_PX = 2.0
 CONV_HOLD_STEPS = 5
 MIN_DEPTH_COLLISION = 0.05  # m

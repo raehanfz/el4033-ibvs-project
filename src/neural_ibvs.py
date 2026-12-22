@@ -9,28 +9,36 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import config as cfg
+from src.env import IBVSEnv
 
-# SE(3) Geodesic Oracle Utility
 
 def rot_log(R: np.ndarray) -> np.ndarray:
-    """ Mengkonversi rotation matrix 3x3 menjadi 3D spin vector (thetau)
     """
+    Convert a 3x3 rotation matrix R in SO(3) to its axis-angle vector theta * u.
+    Uses first-order Taylor expansion near 0 and diagonal extraction near pi.
+
+    Input:
+      R: np.ndarray of shape (3, 3), rotation matrix.
+    Output:
+      w: np.ndarray of shape (3,), rotation vector (rad).
+    """
+    
+    # Extract the angle from R, guard from FP overshoot
     cos_theta = np.clip(0.5 * (np.trace(R) - 1.0), -1.0, 1.0)
     theta = float(np.arccos(cos_theta))
 
-    if theta < 1e-6: # small theta (biar gak 0/0)
-        # Aproksimasi Taylor first-order
+    # Small-angle handler to prevent general formula from going 0/0 because of theta/sin(0) 
+    if theta < 1e-6:
         return 0.5 * np.array([
             R[2, 1] - R[1, 2],
             R[0, 2] - R[2, 0],
             R[1, 0] - R[0, 1],
         ], dtype=np.float64)
 
+    # Near-pi handler to prevent the same but with sin (pi) instead
     if np.pi - theta < 1e-4:
-        # Near pi: extract rotation axis dari diagonal dari (R + I) / 2
         diag = np.clip(0.5 * (np.diag(R) + 1.0), 0.0, 1.0)
         axis = np.sqrt(diag)
-        # Penyelesaian dengan off-diagonal elements
         k = int(np.argmax(axis))
         for j in range(3):
             if j != k and (R[k, j] + R[j, k]) < 0.0:
@@ -40,6 +48,7 @@ def rot_log(R: np.ndarray) -> np.ndarray:
             axis /= norm
         return theta * axis
 
+    # General formula to get the rotation vector
     factor = theta / (2.0 * np.sin(theta))
     return factor * np.array([
         R[2, 1] - R[1, 2],
@@ -58,24 +67,29 @@ def se3_geodesic_oracle(
     desired_pos: np.ndarray | None = None,
 ) -> np.ndarray:
     """
-    Mengkomputasi target-centered SE(3) geodesic (PBVS) camera twist (FoV-safe) v_c*=[v, w]
-    yang dinyatakan dengan frame camera saat ini, drive (R_wc, t_wc) -> (R*, t*) tanpa camera retreat ataupun FoV loss
-    Kinematika centroid target p_c = -R_wc^T @ t_wc di frame camera: dp_c/dt = -v_lin-w_ang x p_c
-    Untuk drive p_c -> p_c*= -R*^T @ t* sepanjang garis lurus di camera frame dengan tetap mengikuti geodesic rotation SO(3):
-        w_ang* = lam_w*log(R_wc^T @ R*)^vee
-        v_lin* = lam_v*(p_c - p_c*) - w_ang* x p_c
+    Compute the target-centered SE(3) geodesic twist in the camera frame.
+    Sets w = lam_w * log(R_wc^T @ R*) and v = lam_v * (p_c - p_star) - w x p_c.
+
+    Inputs:
+      R_wc: np.ndarray of shape (3, 3), camera rotation in world frame.
+      t_wc: np.ndarray of shape (3,), camera position in world frame (m).
+      lam_v, lam_w: float, linear and angular gains.
+      saturate: bool, clip |v| <= V_MAX and |w| <= OMEGA_MAX independently.
+      desired_rot, desired_pos: optional goal pose, defaults to config values.
+    Output:
+      v_c: np.ndarray of shape (6,), expert camera twist [vx, vy, vz, wx, wy, wz].
     """
     R_star = cfg.DESIRED_ROT if desired_rot is None else desired_rot
     t_star = cfg.DESIRED_POS if desired_pos is None else desired_pos
 
-    R_rel = R_wc.T @ R_star
-    w_ang = lam_w * rot_log(R_rel)
-
+    # Angular velocity along the geodesic in SO(3), saturated to OMEGA_MAX
+    w_ang = lam_w * rot_log(R_wc.T @ R_star)
     if saturate:
         w_norm = float(np.linalg.norm(w_ang))
         if w_norm > cfg.OMEGA_MAX:
             w_ang = w_ang * (cfg.OMEGA_MAX / w_norm)
 
+    # Target-centered linear velocity compensating for camera rotation
     p_c = -(R_wc.T @ t_wc)
     p_star = -(R_star.T @ t_star)
     v_lin = lam_v * (p_c - p_star) - np.cross(w_ang, p_c)
@@ -87,10 +101,9 @@ def se3_geodesic_oracle(
 
     return np.concatenate([v_lin, w_ang]).astype(np.float64)
 
-# (Residual MLP) FEATURE-SPACE NEURAL IBVS Network (Residual MLP)
 
 class ResidualBlock(nn.Module):
-    """Single-layer residual block with LayerNorm and SiLU activation."""
+    """Residual linear block with LayerNorm and SiLU activation."""
 
     def __init__(self, hidden_dim: int, dropout: float = 0.0):
         super().__init__()
@@ -107,11 +120,13 @@ class ResidualBlock(nn.Module):
 
 class NeuralIBVSNet(nn.Module):
     """
-    Lightweight Feature-Space Neural IBVS architecture:
-        16 -> 256 -> 256 (res) -> 256 (res) -> 6
+    Residual MLP mapping 16D normalized features to a 6D camera twist.
+    Normalizes input and rescales output with stored buffers.
 
-    Input (16D):  [s_norm - s_star_norm, s_star_norm]
-    Output (6D):  normalized camera twist v_c_norm (scaled by [V_MAX, OMEGA_MAX])
+    Input:
+      x: torch.Tensor of shape (B, 16), [s_norm - s_star_norm, s_star_norm].
+    Output:
+      v_c: torch.Tensor of shape (B, 6), normalized or physical camera twist.
     """
 
     def __init__(
@@ -138,7 +153,6 @@ class NeuralIBVSNet(nn.Module):
         )
         self.output_layer = nn.Linear(hidden_dim, out_dim)
 
-        # Buffers for self-contained normalization at inference time
         self.register_buffer("input_mean", torch.zeros(in_dim, dtype=torch.float32))
         self.register_buffer("input_std", torch.ones(in_dim, dtype=torch.float32))
         self.register_buffer(
@@ -150,7 +164,6 @@ class NeuralIBVSNet(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass returning normalized 6D twist."""
         x_norm = (x - self.input_mean) / self.input_std
         h = self.input_layer(x_norm)
         for block in self.blocks:
@@ -158,69 +171,83 @@ class NeuralIBVSNet(nn.Module):
         return self.output_layer(h)
 
     def predict_twist(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass returning physical 6D camera twist [vx, vy, vz, wx, wy, wz]."""
         return self.forward(x) * self.output_scale
 
 
 def build_feature_vector(s_norm: np.ndarray, s_star_norm: np.ndarray) -> np.ndarray:
-    """Construct the 16D input vector [s_norm - s_star_norm, s_star_norm]."""
+    """
+    Build the 16D network input [s_norm - s_star_norm, s_star_norm].
+
+    Inputs:
+      s_norm, s_star_norm: np.ndarray of shape (8,), normalized coordinates.
+    Output:
+      feat: np.ndarray of shape (16,), float32 feature vector.
+    """
     return np.concatenate([s_norm - s_star_norm, s_star_norm]).astype(np.float32)
 
 
-# INFERENCE
-
-class NeuralIBVS:
+def load_neural_model(
+    weights_path: str | Path = "models/neural_ibvs_best.pt",
+    device: str = "cpu",
+) -> tuple[NeuralIBVSNet, torch.device]:
     """
-    Inference wrapper untuk Feature-Space Neural IBVS.
-    mencocokkan control interface yang dibutuhkan scripts/benchmark.py:
-        - compute_control(obs: dict) -> np.ndarray of shape (6,)
-        - reset() -> None
+    Load a trained NeuralIBVSNet checkpoint onto the given device in eval mode.
+
+    Inputs:
+      weights_path: str or Path, checkpoint file path.
+      device: str, torch device string such as "cpu" or "cuda".
+    Outputs:
+      model: NeuralIBVSNet ready for inference.
+      dev: torch.device where model parameters reside.
     """
+    # Resolve relative paths against the repository root
+    dev = torch.device(device)
+    path = Path(weights_path)
+    if not path.is_absolute() and not path.exists():
+        path = ROOT_DIR / path
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Model weights not found at '{path}'. Run 'python scripts/train_neural.py' first."
+        )
 
-    def __init__(
-        self,
-        weights_path: str | Path = "models/neural_ibvs_best.pt",
-        device: str = "cpu",
-    ):
-        self.device = torch.device(device)
-        path = Path(weights_path)
-        if not path.is_absolute() and not path.exists():
-            path = ROOT_DIR / path
-        if not path.exists():
-            raise FileNotFoundError(
-                f"Model weights not found at '{path}'. Run 'python scripts/train.py' first."
-            )
-
-        checkpoint = torch.load(path, map_location=self.device, weights_only=True)
-        arch = checkpoint.get("arch", {})
-        self.model = NeuralIBVSNet(
-            in_dim=arch.get("in_dim", 16),
-            hidden_dim=arch.get("hidden_dim", 256),
-            out_dim=arch.get("out_dim", 6),
-            num_res_blocks=arch.get("num_res_blocks", 2),
-            dropout=0.0,
-        ).to(self.device)
-        self.model.load_state_dict(checkpoint["model_state_dict"])
-        self.model.eval()
-        self.weights_path = path
-
-    def reset(self) -> None:
-        """Stateless controller; provided for benchmark interface compatibility."""
-        pass
-
-    @torch.no_grad()
-    def compute_control(self, obs: dict) -> np.ndarray:
-        """Map observed 2D normalized features to 6D camera velocity v_c."""
-        feat = build_feature_vector(obs["s_norm"], obs["s_star_norm"])
-        x = torch.from_numpy(feat).unsqueeze(0).to(self.device)
-        v_c = self.model.predict_twist(x).squeeze(0).cpu().numpy().astype(np.float64)
-        return v_c
+    # Reconstruct architecture from checkpoint metadata and load weights
+    checkpoint = torch.load(path, map_location=dev, weights_only=True)
+    arch = checkpoint.get("arch", {})
+    model = NeuralIBVSNet(
+        in_dim=arch.get("in_dim", 16),
+        hidden_dim=arch.get("hidden_dim", 256),
+        out_dim=arch.get("out_dim", 6),
+        num_res_blocks=arch.get("num_res_blocks", 2),
+        dropout=0.0,
+    ).to(dev)
+    model.load_state_dict(checkpoint["model_state_dict"])
+    model.eval()
+    return model, dev
 
 
-# TEST
+@torch.no_grad()
+def neural_ibvs(
+    obs: dict,
+    model: NeuralIBVSNet,
+    device: torch.device | str = "cpu",
+) -> np.ndarray:
+    """
+    Compute the 6D camera twist from 2D normalized features using a trained model.
+
+    Inputs:
+      obs: dict containing "s_norm" (8,) and "s_star_norm" (8,).
+      model: NeuralIBVSNet returned by load_neural_model.
+      device: torch.device or str matching the model device.
+    Output:
+      v_c: np.ndarray of shape (6,), physical camera twist [vx, vy, vz, wx, wy, wz].
+    """
+    feat = build_feature_vector(obs["s_norm"], obs["s_star_norm"])
+    x = torch.from_numpy(feat).unsqueeze(0).to(device)
+    return model.predict_twist(x).squeeze(0).cpu().numpy().astype(np.float64)
+
+
 if __name__ == "__main__":
     net = NeuralIBVSNet()
     n_params = sum(p.numel() for p in net.parameters())
-    dummy = torch.zeros(1, 16)
-    out = net.predict_twist(dummy)
+    out = net.predict_twist(torch.zeros(1, 16))
     print(f"NeuralIBVSNet parameters: {n_params:,} | Output shape: {tuple(out.shape)}")
