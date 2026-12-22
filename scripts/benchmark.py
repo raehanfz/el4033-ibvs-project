@@ -905,8 +905,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
         for sc_name, cond_label, param_val, poses, sigma_px, alpha, seed_offset in scenario_specs:
             t_sc = time.perf_counter()
             for ctrl_name, factory in factories.items():
-                ctrl = factory()
                 for seed_idx, (pos0, rot0) in enumerate(poses):
+                    ctrl = factory()
                     metrics, _ = run_episode(
                         controller=ctrl,
                         pos0=pos0,
